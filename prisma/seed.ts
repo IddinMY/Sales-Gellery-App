@@ -14,7 +14,14 @@
 import bcrypt from "bcryptjs";
 import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 import { PrismaClient } from "../lib/generated/prisma/client";
-import { addDays, todayKL, nowTimeKL, isWithin, addMinutes } from "../lib/time";
+import {
+  addDays,
+  addMinutes,
+  minutesToTime,
+  nowTimeKL,
+  timeToMinutes,
+  todayKL,
+} from "../lib/time";
 import { normalizePhone } from "../lib/phone";
 
 const adapter = new PrismaBetterSqlite3({
@@ -220,64 +227,102 @@ async function main() {
   }
 
   // ---- Today, hand-crafted for the board -----------------------------------
-  const covering = (t: { startTime: string; endTime: string }) =>
-    isWithin(NOW, t.startTime, t.endTime);
+  // Today's windows are anchored to the current clock time rather than fixed
+  // office hours, so the board demonstrates every state whenever the seed is
+  // run — including late at night. Real rosters come from the admin screen and
+  // use the normal morning/evening presets.
+  const clampTime = (time: string) =>
+    time > "23:59" ? "23:59" : time < "00:00" ? "00:00" : time;
+  const anchor = minutesToTime(Math.floor(timeToMinutes(NOW) / 30) * 30);
+  const at = (minutes: number) => clampTime(addMinutes(anchor, minutes));
 
-  // Gallery 1 — both shifts assigned; whichever covers "now" is checked in.
-  for (const template of [MORNING, EVENING]) {
-    const live = covering(template);
-    shifts.push({
-      galleryId: g1.id,
-      agentId: agents[0].id,
-      date: TODAY,
-      ...template,
-      status: "ASSIGNED",
-      // Checked in a few minutes after the shift began.
-      checkedInAt: live ? addMinutes(template.startTime, 6) : null,
-      checkedOutAt: null,
-      createdById: admin.id,
-    });
-  }
+  // Label from the actual start time so an anchored window is not called a
+  // "Morning" shift when it happens to begin at 6:30pm.
+  const labelFor = (start: string) => (start < "12:00" ? "MORNING" : "EVENING");
+  /** Covers "now". */
+  const nowShift = {
+    startTime: at(-120),
+    endTime: at(120),
+    type: labelFor(at(-120)),
+  };
+  /** Starts later today. */
+  const nextShift = {
+    startTime: at(120),
+    endTime: at(300),
+    type: labelFor(at(120)),
+  };
 
-  // Gallery 2 — assigned but nobody has tapped "I've opened": schedule only.
-  for (const template of [MORNING, EVENING]) {
-    shifts.push({
-      galleryId: g2.id,
-      agentId: template.type === "MORNING" ? agents[1].id : agents[2].id,
-      date: TODAY,
-      ...template,
-      status: "ASSIGNED",
-      checkedInAt: null,
-      checkedOutAt: null,
-      createdById: admin.id,
-    });
-  }
+  // Gallery 1 — on duty and checked in: OPEN, confirmed (green).
+  shifts.push({
+    galleryId: g1.id,
+    agentId: agents[0].id,
+    date: TODAY,
+    ...nowShift,
+    status: "ASSIGNED",
+    checkedInAt: addMinutes(nowShift.startTime, 6), // arrived just after opening
+    checkedOutAt: null,
+    createdById: admin.id,
+  });
+  shifts.push({
+    galleryId: g1.id,
+    agentId: agents[4].id,
+    date: TODAY,
+    ...nextShift,
+    status: "ASSIGNED",
+    createdById: admin.id,
+  });
 
-  // Gallery 3 — full day, already checked out early: CLOSED despite schedule.
+  // Gallery 2 — rostered but nobody tapped "I've opened": OPEN per schedule.
+  shifts.push({
+    galleryId: g2.id,
+    agentId: agents[1].id,
+    date: TODAY,
+    ...nowShift,
+    status: "ASSIGNED",
+    checkedInAt: null,
+    checkedOutAt: null,
+    createdById: admin.id,
+  });
+  shifts.push({
+    galleryId: g2.id,
+    agentId: agents[2].id,
+    date: TODAY,
+    ...nextShift,
+    status: "ASSIGNED",
+    createdById: admin.id,
+  });
+
+  // Gallery 3 — checked out early: CLOSED even though the schedule says open.
   shifts.push({
     galleryId: g3.id,
     agentId: agents[3].id,
     date: TODAY,
-    startTime: "09:30",
-    endTime: "18:30",
+    startTime: nowShift.startTime,
+    endTime: nextShift.endTime,
     type: "FULL_DAY",
     status: "ASSIGNED",
-    checkedInAt: "09:28",
-    checkedOutAt: NOW > "09:28" ? NOW : "09:30",
+    checkedInAt: addMinutes(nowShift.startTime, 3),
+    checkedOutAt: at(-30),
     createdById: admin.id,
   });
 
-  // Gallery 4 — shifts posted but unclaimed: nobody on duty (amber).
-  for (const template of [MORNING, EVENING]) {
-    shifts.push({
-      galleryId: g4.id,
-      agentId: null,
-      date: TODAY,
-      ...template,
-      status: "OPEN",
-      createdById: admin.id,
-    });
-  }
+  // Gallery 4 — shift posted but unclaimed: nobody on duty (amber).
+  shifts.push({
+    galleryId: g4.id,
+    agentId: null,
+    date: TODAY,
+    ...nowShift,
+    status: "OPEN",
+    createdById: admin.id,
+  });
+  shifts.push({
+    galleryId: g4.id,
+    agentId: null,
+    date: TODAY,
+    ...nextShift,
+    status: "OPEN",
+    createdById: admin.id,
+  });
 
   // Gallery 5 — no duty created for today at all (amber).
 
@@ -421,11 +466,23 @@ async function main() {
   const eventSlots = [];
   for (let offset = 0; offset <= 2; offset++) {
     const date = addDays(TODAY, offset);
-    eventSlots.push(
-      { eventId: fair.id, date, startTime: "10:00", endTime: "14:00", capacity: 3 },
-      { eventId: fair.id, date, startTime: "14:00", endTime: "18:00", capacity: 3 },
-      { eventId: fair.id, date, startTime: "18:00", endTime: "22:00", capacity: 2 },
-    );
+    // Today's first slot brackets the current time so the board's "on now"
+    // marker is visible whenever the seed runs; later days use mall hours.
+    const slots =
+      offset === 0
+        ? [
+            { startTime: at(-90), endTime: at(90), capacity: 3 },
+            { startTime: at(90), endTime: at(270), capacity: 3 },
+            { startTime: at(270), endTime: at(420), capacity: 2 },
+          ]
+        : [
+            { startTime: "10:00", endTime: "14:00", capacity: 3 },
+            { startTime: "14:00", endTime: "18:00", capacity: 3 },
+            { startTime: "18:00", endTime: "22:00", capacity: 2 },
+          ];
+    for (const slot of slots) {
+      eventSlots.push({ eventId: fair.id, date, ...slot });
+    }
   }
   await prisma.eventSlot.createMany({ data: eventSlots });
 
@@ -435,13 +492,20 @@ async function main() {
   });
 
   const signups: { slotId: string; agentId: string }[] = [];
-  // Fill the first slot completely so "FULL" is visible, then scatter the rest.
+
+  // Fill the first slot to capacity *without* the demo agent, so they see a
+  // genuinely full slot they cannot join. Put them in the second slot instead
+  // so "You're in" is demoable too.
   if (createdSlots[0]) {
-    for (const agent of [agents[0], agents[1], agents[2]]) {
+    for (const agent of [agents[1], agents[2], agents[3]]) {
       signups.push({ slotId: createdSlots[0].id, agentId: agent.id });
     }
   }
-  for (const slot of createdSlots.slice(1)) {
+  if (createdSlots[1]) {
+    signups.push({ slotId: createdSlots[1].id, agentId: agents[0].id });
+  }
+
+  for (const slot of createdSlots.slice(2)) {
     const taken = new Set<string>();
     const count = Math.floor(rand() * slot.capacity);
     for (let i = 0; i < count; i++) {
