@@ -1,0 +1,192 @@
+// Sales Gallery App — schema
+//
+// Design notes:
+//  * All dates are stored as "YYYY-MM-DD" strings and all times as "HH:mm"
+//    (24h) strings, in Malaysia local time (Asia/Kuala_Lumpur). ISO strings
+//    sort lexicographically, so ordering and overlap comparisons work as plain
+//    string comparisons and there is no UTC drift on "today's duty".
+//  * SQLite has no native enums, so status columns are Strings. The allowed
+//    values live in lib/constants.ts. Swapping the datasource to postgresql
+//    later is a provider change plus an optional enum migration.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  phone        String // Malaysian mobile, stored normalised: 60123456789
+  role         String   @default("AGENT") // ADMIN | AGENT
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  appointments   Appointment[]
+  dutyShifts     DutyShift[]   @relation("ShiftAgent")
+  createdShifts  DutyShift[]   @relation("ShiftCreator")
+  swapsRequested SwapRequest[] @relation("SwapFrom")
+  swapsReceived  SwapRequest[] @relation("SwapTo")
+  eventSignups   EventSignup[]
+}
+
+model Project {
+  id        String   @id @default(cuid())
+  name      String
+  code      String   @unique
+  developer String
+  location  String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  galleries Gallery[]
+}
+
+model Gallery {
+  id        String @id @default(cuid())
+  projectId String
+  name      String
+  address   String
+
+  openTime  String @default("09:30")
+  closeTime String @default("18:00")
+
+  /// How many viewing appointments may overlap at this gallery at once.
+  viewingCapacity Int     @default(2)
+  isActive        Boolean @default(true)
+
+  project      Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  appointments Appointment[]
+  dutyShifts   DutyShift[]
+
+  @@index([projectId])
+}
+
+model Appointment {
+  id        String @id @default(cuid())
+  galleryId String
+  agentId   String
+
+  clientName  String
+  clientPhone String
+  notes       String?
+
+  date         String // YYYY-MM-DD
+  startTime    String // HH:mm
+  endTime      String // HH:mm — denormalised from startTime + durationMins so
+  durationMins Int    @default(60) //  overlap checks are a plain string range query
+
+  status    String   @default("UPCOMING") // UPCOMING | COMPLETED | CANCELLED | NO_SHOW
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  gallery Gallery @relation(fields: [galleryId], references: [id], onDelete: Cascade)
+  agent   User    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@index([galleryId, date])
+  @@index([agentId, date])
+  @@index([date, status])
+}
+
+model DutyShift {
+  id        String  @id @default(cuid())
+  galleryId String
+  /// null while the shift is unclaimed (status OPEN).
+  agentId   String?
+
+  date      String // YYYY-MM-DD
+  startTime String // HH:mm
+  endTime   String // HH:mm
+  type      String // MORNING | EVENING | FULL_DAY
+  status    String @default("ASSIGNED") // OPEN | ASSIGNED | CANCELLED
+
+  /// Actual gallery open/close, recorded by the duty agent. When set these
+  /// override the scheduled window on the "who's at the gallery now" board.
+  checkedInAt  String? // HH:mm
+  checkedOutAt String? // HH:mm
+
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  gallery      Gallery       @relation(fields: [galleryId], references: [id], onDelete: Cascade)
+  agent        User?         @relation("ShiftAgent", fields: [agentId], references: [id], onDelete: SetNull)
+  createdBy    User?         @relation("ShiftCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  swapRequests SwapRequest[]
+
+  @@index([galleryId, date])
+  @@index([agentId, date])
+  @@index([date])
+}
+
+model SwapRequest {
+  id          String @id @default(cuid())
+  shiftId     String
+  fromAgentId String
+  toAgentId   String
+
+  message     String?
+  status      String    @default("PENDING") // PENDING | ACCEPTED | DECLINED | CANCELLED
+  createdAt   DateTime  @default(now())
+  respondedAt DateTime?
+
+  shift     DutyShift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  fromAgent User      @relation("SwapFrom", fields: [fromAgentId], references: [id], onDelete: Cascade)
+  toAgent   User      @relation("SwapTo", fields: [toAgentId], references: [id], onDelete: Cascade)
+
+  @@index([toAgentId, status])
+  @@index([fromAgentId, status])
+  @@index([shiftId])
+}
+
+model Event {
+  id          String   @id @default(cuid())
+  name        String
+  location    String // e.g. "Mid Valley Megamall, Centre Court"
+  description String?
+  startDate   String // YYYY-MM-DD
+  endDate     String // YYYY-MM-DD
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  slots EventSlot[]
+
+  @@index([startDate])
+}
+
+model EventSlot {
+  id        String @id @default(cuid())
+  eventId   String
+  date      String // YYYY-MM-DD
+  startTime String // HH:mm
+  endTime   String // HH:mm
+  /// How many agents are needed for this slot.
+  capacity  Int    @default(2)
+
+  event   Event         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  signups EventSignup[]
+
+  @@index([eventId, date])
+  @@index([date])
+}
+
+model EventSignup {
+  id        String   @id @default(cuid())
+  slotId    String
+  agentId   String
+  createdAt DateTime @default(now())
+
+  slot  EventSlot @relation(fields: [slotId], references: [id], onDelete: Cascade)
+  agent User      @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  /// Database-level guard: an agent cannot sign up for the same slot twice.
+  @@unique([slotId, agentId])
+  @@index([agentId])
+}
